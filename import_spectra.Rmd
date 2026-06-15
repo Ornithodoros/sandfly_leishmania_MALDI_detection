@@ -1,0 +1,205 @@
+---
+title: "Spectra importation"
+author: "A. Huguenin"
+date: "2026-05-03"
+output: html
+---
+
+# Introduction :
+
+This script import spectra from raw Bruker fid files. Do pre-processing and peaks detection before creating an R dataframe suitable for further analysis.
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+require(tidyverse)
+require(MALDIquant)
+require(MALDIquantForeign)
+require(MALDIrppa)
+require(stringr)
+require(ggplot2)
+require(rstudioapi)
+require(janitor)
+```
+
+## R custom functions
+
+Home made functions definitions
+
+```{r func_definitions}
+
+maldi_spectre_import <- function(fp){
+  maldi_spec<-importBrukerFlex(fp)
+  any(sapply(maldi_spec, isEmpty)) # Look for empty spectra 
+  all(sapply(maldi_spec, isRegular)) # Look for centroid
+  spectra<-trim(maldi_spec, range=c(3000, 15000))
+  spectra <- transformIntensity(maldi_spec, method="sqrt")
+  spectra <- smoothIntensity(spectra, method="SavitzkyGolay", halfWindowSize=5) # Smoothing using Savitzky Golay method
+  spectra <- removeBaseline(spectra, method="SNIP", iterations=100) # baseline substraction
+  spectra <- calibrateIntensity(spectra, method="TIC") # Intensity calibration using TIC
+  spectra<-removeEmptyMassObjects(spectra)
+  return(spectra)
+}
+
+remove_trailing_columns <- function(df){
+  # Identify numeric columns
+  num_cols <- names(df)[sapply(df, is.numeric)]
+  
+  # Function to compute means for each base
+  for (b in unique(gsub("\\.\\d+$", "", num_cols))) {
+    # Get all numeric columns for this base
+    cols <- grep(paste0("^", b, "(\\.\\d+)?$"), num_cols, value = TRUE)
+    if (length(cols) > 0) {
+      # Calculate mean across versions for each row, assign to base column
+      df[[b]] <- rowMeans(df[cols], na.rm = TRUE)
+    }
+  }
+  
+  # Remove versioned numeric columns (leave only base columns and all non-numeric columns)
+  to_remove <- grep("\\.\\d+$", num_cols, value = TRUE)
+  df <- df[ , !(names(df) %in% to_remove)]
+}
+
+conf_mat<-function(prediction,target){
+  conf_mat<-cvms::confusion_matrix(targets = target,predictions = prediction)
+  plot_confusion_matrix(conf_mat$`Confusion Matrix`[[1]], add_normalized=FALSE)
+}
+```
+
+# Data loading
+
+Data loading and conversion to MALDIQuant Spectra object
+
+```{r data_load, echo=FALSE}
+fp<-rstudioapi::selectDirectory()
+print(paste("Reading spectra from :", fp))
+spectra<-maldi_spectre_import(fp) 
+```
+
+# Spectral preprocessing
+
+Preprocessing using MALDIrppa library
+screenSpectra function A score threshold adjusted manually,the retained threshold after visual inspection was 1.5.
+```{r filtering}
+# Filtering spectra of acceptable quality
+sc.results <- screenSpectra(spectra, threshold = 1.5, estimator = "Q", method = "boxplot")
+summary(sc.results)
+plot(sc.results, labels = TRUE)
+# plot some rejected spectra
+plot(spectra[[2693]])
+plot(spectra[[3629]])
+print(paste("Number of filtered spectra :", length(sc.results$fspectra)))
+summary(sc.results)
+plot(sc.results, labels = TRUE)
+SigNoi <- 3 # Peak extraction
+hws <- 20 # Peak extraction
+tol <- 0.005 # Peak binning 
+
+#Peaks detection and alignment
+peaks<-detectPeaks(sc.results$fspectra, SNR = SigNoi, halfWindowSize = hws)
+peaks<-alignPeaks(peaks, minFreq = 0.1, tolerance = 0.005, allowNoMatches=TRUE)
+peakPatterns(peaks)
+
+```
+# Dataframe conversion
+
+```{r dataframe_conversion}
+#Metadata extraction
+samples <- as.character(sapply(sc.results$fspectra, function(x) metaData(x)$sampleName))
+acqMeth<- factor(sapply(sc.results$fspectra, function(x) metaData(x)$acquisitionMethod))
+acqDate<- factor(sapply(sc.results$fspectra, function(x) metaData(x)$acquisitionDate))
+spot<-factor((sapply(sc.results$fspectra, function(x) metaData(x)$spot)))
+plate<-factor((sapply(sc.results$fspectra, function(x) metaData(x)$targetIdString)))
+fullName <- as.character(sapply(sc.results$fspectra, function(x) metaData(x)$fullName))
+file<-as.character(sapply(sc.results$fspectra, function(x) metaData(x)$file))
+
+#transformation to matrix/dataframe
+maldi_matrice<-intensityMatrix(peaks)
+colnames(maldi_matrice)<-round(as.numeric(colnames(maldi_matrice)))
+maldi_matrice[is.na(maldi_matrice)] <- 0
+maldi_matrice[is.nan(maldi_matrice)] <- 0
+maldi_df<-as.data.frame(maldi_matrice)
+rm(maldi_matrice)
+maldi_df<- maldi_df[!duplicated(as.list(maldi_df))]
+maldi_df$samples<-samples
+maldi_df$fullname<-fullName
+maldi_df$file<-file
+maldi_df$spot<-spot
+maldi_df$date<-acqDate
+maldi_df$plate<-plate
+maldi_df$samples3<-str_split_i(maldi_df$samples,"_", 3)
+# Rename some samples
+maldi_df<- maldi_df %>%
+  mutate(
+    samples = case_when(
+      samples == "C4_3"  ~ "LC4.3",
+      samples == "C5_1"  ~ "LC5.1",
+      samples == "C5_2"  ~ "LC5.2",
+      samples == "C5_3"  ~ "LC5.3",
+      samples == "C6_1"  ~ "LC6.1",
+      samples == "C6_2"  ~ "LC6.2",
+      samples == "C6_3"  ~ "LC6.3",
+      samples == "C7_1"  ~ "LC7.1",
+      samples == "C7_2"  ~ "LC7.2",
+      samples == "C7_3"  ~ "LC7.3",
+      samples == "CO1"   ~ "LC0.1", 
+      samples == "CO2"   ~ "LC0.2", 
+      samples == "CO2_1" ~ "LC2.1",
+      samples == "CO2_2" ~ "LC2.2",
+      samples == "CO2_3" ~ "LC2.3",
+      samples == "CO3"   ~ "LC0.3",
+      samples == "CO3_1" ~ "LC3.1",
+      samples == "CO3_2" ~ "LC3.2",
+      samples == "CO3_3" ~ "LC3.3",
+      samples == "CO4_1" ~ "LC4.1",
+      samples == "CO4_2" ~ "LC4.2",
+      samples == "CO4_3" ~ "LC4.3",
+      samples == "CY3"   ~ "LC4.3",
+      TRUE ~ samples
+    )
+  )
+
+print("Number of spectra per sample name")
+table(maldi_df$samples) %>% knitr::kable()
+table(maldi_df$samples3) %>% knitr::kable()
+
+maldi_df<-remove_trailing_columns(maldi_df)
+
+maldi_df <- maldi_df[ , sort(names(maldi_df))]
+maldi_df[is.na(maldi_df)] <- 0
+```
+
+# Metadata
+## Loading metadata 
+```{r}
+metadata<-read.csv2(paste0(fp,"/metadata.csv"), header = TRUE)
+``` 
+## Dataset composition from metadata: 
+```{r}
+table(metadata$species)
+table(metadata$species, metadata$infection)
+table(metadata$species, metadata$test)
+``` 
+
+## Fusionning dataset
+Dataset were fusionned by "samples" and some non interesting columns are removed.
+```{r}
+df <-left_join(maldi_df,metadata,by="samples") %>%
+  dplyr::filter(is.na(species) == FALSE) %>%
+  dplyr::select(-c("samples3"))
+```
+
+## Some informations about species and specimens
+
+```{r}
+table(df$samples,df$species)
+table(df$species,df$infection)
+table(df$species,df$test)
+``` 
+
+# Write final dataset in an R object and a csv file 
+
+```{r}
+write.csv2(df,paste0(fp,"/clean_dataset.csv")) # Csv for manual inspection
+saveRDS(df,paste0(fp,"/clean_dataset.RDS")) # RDS for PCA and machine learning
+```

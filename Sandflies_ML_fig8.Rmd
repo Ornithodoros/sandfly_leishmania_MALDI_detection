@@ -1,0 +1,131 @@
+---
+title: "Sandflies_ML_fig8"
+author: "A. Huguenin"
+date: "2026-06-14"
+output: html_document
+---
+
+# Comparaison of important peaks between Lutzomyia and Nissomyia
+## Loading libraries
+```{r}
+require(tidyverse)
+require(ggVennDiagram)
+require(heatmaply)
+require(cowplot)
+
+``` 
+
+## Define important features (e.g., top importance or non-zero)
+```{r}
+important_peaks_lutzomyia <- read.csv2("../data/MALDI/global_varimp_lutzomyia.csv")
+names(important_peaks_lutzomyia)<-c("mz","lutzomyia_svm","lutzomyia_rf","lutzomyia_pls","lutzomyia_knn","lutzomyia_sda","lutzomyia_xgb")
+
+important_peaks_nyssomyia <- read.csv2("../data/MALDI/global_varimp_nyssomyia.csv")
+names(important_peaks_nyssomyia)<-c("mz","nyssomyia_svm","nyssomyia_rf","nyssomyia_pls","nyssomyia_knn","nyssomyia_sda","nyssomyia_xgb")
+
+
+
+pls_lutzomyia_mz <- important_peaks_lutzomyia$mz[important_peaks_lutzomyia$lutzomyia_pls > 20] 
+sda_lutzomyia_mz <- important_peaks_lutzomyia$mz[important_peaks_lutzomyia$lutzomyia_sda > 20] 
+rf_lutzomyia_mz <- important_peaks_lutzomyia$mz[important_peaks_lutzomyia$lutzomyia_rf > 20] 
+knn_lutzomyia_mz <- important_peaks_lutzomyia$mz[important_peaks_lutzomyia$lutzomyia_knn > 20] 
+pls_nyssomyia_mz <- important_peaks_nyssomyia$mz[important_peaks_nyssomyia$nyssomyia_pls > 20] 
+sda_nyssomyia_mz <- important_peaks_nyssomyia$mz[important_peaks_nyssomyia$nyssomyia_sda > 20] 
+rf_nyssomyia_mz <- important_peaks_nyssomyia$mz[important_peaks_nyssomyia$nyssomyia_rf > 20]
+knn_nyssomyia_mz <- important_peaks_nyssomyia$mz[important_peaks_nyssomyia$nyssomyia_knn > 20]
+
+sets1 <- list(
+  PLS_Lutzomyia = unique(pls_lutzomyia_mz),
+  PLS_Nyssomyia = unique(pls_nyssomyia_mz)
+)
+sets2<-list(
+  RF_Lutzomyia = unique(rf_lutzomyia_mz),
+  RF_Nyssomyia = unique(rf_nyssomyia_mz)
+)
+
+sets3<-list(
+  SDA_Lutzomyia = unique(sda_lutzomyia_mz),
+  SDA_Nyssomyia = unique(sda_nyssomyia_mz)
+)
+
+sets4<-list(
+  KNN_Lutzomyia = unique(sda_lutzomyia_mz),
+  KNN_Nyssomyia = unique(sda_nyssomyia_mz)
+)
+``` 
+
+## Plotting Venn-diagrams
+```{r}
+p1<-ggVennDiagram::ggVennDiagram(sets1,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2)) + 
+  coord_cartesian(clip = "off") +
+  theme(
+    plot.margin = margin(t = 20, r = 10, b = 20, l = 10),
+    legend.position = "bottom"
+  )
+
+p2<-ggVennDiagram::ggVennDiagram(sets2,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2))+ 
+  coord_cartesian(clip = "off") +
+  theme(
+    plot.margin = margin(t = 20, r = 10, b = 20, l = 10),
+    legend.position = "bottom"
+  )
+
+p3<-ggVennDiagram::ggVennDiagram(sets3,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2))+ 
+  coord_cartesian(clip = "off") +
+  theme(
+    plot.margin = margin(t = 20, r = 10, b = 20, l = 10),
+    legend.position = "bottom"
+  )
+p4<-ggVennDiagram::ggVennDiagram(sets4,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2))+ 
+  coord_cartesian(clip = "off") +
+  theme(
+    plot.margin = margin(t = 20, r = 10, b = 20, l = 10),
+    legend.position = "bottom"
+  )
+
+plot_grid(p1,p2,p3,p4,
+          nrow=2, 
+          align = "v",
+    #       rel_heights = c(2, 2),
+    # rel_widths = c(1, 1, 1),
+    labels = c("A","B","C","D"))
+``` 
+
+## Correlation of peaks
+```{r}
+pls_peaks<-left_join(important_peaks_lutzomyia,important_peaks_nyssomyia, by="mz")%>%
+  dplyr::select(c("mz","lutzomyia_pls","nyssomyia_pls")) %>%
+  column_to_rownames(var = "mz") %>%
+  drop_na()
+
+plsreg<-lm(lutzomyia_pls~nyssomyia_pls,data = pls_peaks)
+summary(plsreg)
+plot(pls_peaks)
+abline(plsreg, col = "red", lwd = 2)
+
+pls_peaks<-pls_peaks %>%
+  dplyr::filter(lutzomyia_pls>20) %>%
+  drop_na() %>%
+  as_tibble()
+
+pls_cormatrix<-cor(pls_peaks, method = "pearson")
+
+corrplot::corrplot(pls_cormatrix, order = "hclust")
+heatmaply_cor(pls_cormatrix)
+
+plot(important_peaks_lutzomyia$lutzomyia_pls,important_peaks_nyssomyia$nyssomyia_pls)
+
+``` 
+

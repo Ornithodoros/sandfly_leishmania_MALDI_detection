@@ -1,0 +1,743 @@
+---
+title: "Leishmania sandflies infection Lutzomyia"
+author: "A. Huguenin"
+date: "2026-05-03"
+output: html_document
+---
+
+# Preprocessing 
+## Loading libraries
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+require(tidyverse)
+require(rstudioapi)
+require(stringr)
+require(ggplot2)
+require(ggpubr)
+require(rstatix)
+require(gt)
+require(doParallel)
+require(cowplot)
+require(dendextend)
+require(caret)
+require(cvms)
+require(ggpubr)
+require(janitor)
+require(pROC) 
+require(ROCR)
+require(ggimage)
+require(pheatmap)
+require(themis)
+require(broom)
+```
+
+## Home made functions definitions
+
+```{r func_definitions}
+ conf_mat<-function(prediction,target){
+    conf_mat<-cvms::confusion_matrix(targets = target,predictions = prediction)
+    plot_confusion_matrix(conf_mat$`Confusion Matrix`[[1]], add_normalized=FALSE)
+ }
+
+roc_jeu_donne<-function(model,dataset){
+  dataset$evaluation<-factor(dataset$infection)
+  pred<-predict(model,dataset, type = "prob") %>% as.data.frame()
+  pred$evaluation<-factor(max.col(pred[,1:2]), levels=1:2, labels=c("X0","X1"))
+  pred$X1<-as.numeric(pred$X1)
+  pred$X0<-as.numeric(pred$X0)
+  print(pred)
+  roc_res<-roc(response=dataset$infection,predictor=pred$X1, levels = c("X0","X1"))
+  return(roc_res)
+}
+```
+
+## Loading data
+```{r}
+#work_dir<-rstudioapi::selectDirectory()
+work_dir<-"~/Dropbox/Recherche/Projets/MALDI/MALDI_Entomo/Phleb Magda/data/MALDI/sandfly_leishmania_spectra" # debug
+df<-readRDS(paste0(work_dir,"clean_dataset.RDS")) %>%
+  mutate(infection=as.character(ifelse(infection==0,"X0","X1")),
+         infection=as.factor(infection)) # X0 not infected, X1 infected
+df$infection<-relevel(df$infection,ref="X1")
+str(df$infection)
+levels(df$infection)
+``` 
+
+# *Lutzomyia longipalpis* analysis
+## Dataset
+Selection of only *Lu. longipalpis*
+```{r}
+df_infection_lutzomyia<- df %>% dplyr::filter(species == "Lutzomyia longipalpis") %>%
+  dplyr::filter(!samples %in% c("LL7I_5","LLC1","LLC2","LLC3","LLC4","LLC5"))
+``` 
+
+Dataset composition description
+```{r}
+print("Check species vs infection status")
+table(df_infection_lutzomyia$species, df_infection_lutzomyia$infection)
+print("Check sexe vs sample name")
+table(df_infection_lutzomyia$sex, df_infection_lutzomyia$samples) 
+print("Check number of samples")
+table(df_infection_lutzomyia$samples) %>% length()
+print("Check number of samples by sex")
+table(df_infection_lutzomyia$samples,df_infection_lutzomyia$sex)
+print("Check number of samples by sex and infection status")
+summary_lutzomyia_table<-df_infection_lutzomyia %>% as_tibble() %>%
+  group_by(samples, sex, infection) %>%
+  summarise(n=n())
+table(summary_lutzomyia_table$infection)
+print("Number of processed spectra")
+sum(summary_lutzomyia_table$n)
+summary_lutzomyia_table %>% 
+  group_by(infection) %>%
+  summarise(n_spectra=sum(n))
+print("Check test dataset composition")
+df_infection_lutzomyia %>%
+  dplyr::filter(test == 1) %>%
+  group_by(samples,day_of_infection,infection)%>%
+  summarise(n=n())
+table(df_infection_lutzomyia$samples, df_infection_lutzomyia$test)
+table(df_infection_lutzomyia$infection, df_infection_lutzomyia$test)
+print("Check Day of infections")
+table(df_infection_lutzomyia$day_of_infection, df_infection_lutzomyia$infection)
+``` 
+
+# Detection of infection in *Lu. longipalpis*
+
+## Predicting infection : dataset selection on adults
+
+```{r}
+print("Samples by training/Validation or Test condition :")
+table(df_infection_lutzomyia$samples,df_infection_lutzomyia$test)
+
+spc_ML<- df_infection_lutzomyia  %>%
+  dplyr::select(-c("samples","spot","date","plate","sex","file","stage","collection_date","maldi_acquisition_date","stage_simplified","species","preservation_time","fullname","day_of_infection")) 
+spc_ML$infection<-make.names(spc_ML$infection)
+names(spc_ML$infection)<-make.names(spc_ML$infection)
+spc_ML$infection<-factor(spc_ML$infection)
+
+levels(spc_ML$infection)
+spc_ML$infection<-relevel(spc_ML$infection,ref = "X1")
+typeof(spc_ML$infection)
+str(spc_ML$infection)
+# creation of test dataset
+spc_test<-spc_ML %>% dplyr::filter(test==1) %>% dplyr::select(-c("test"))
+# removing test samples from training/validation dataset
+spc_ML<-spc_ML%>% dplyr::filter(test==0) %>% dplyr::select(-c("test"))
+# Removing near Zero variables
+nzv <- nearZeroVar(spc_ML, saveMetrics = TRUE)
+zero_var_names <- rownames(nzv[nzv$zeroVar == TRUE, ])
+spc_ML <- spc_ML[ , !(names(spc_ML) %in% zero_var_names)]
+spc_test <- spc_test[ , !(names(spc_test) %in% zero_var_names)]
+#names(spc_ML)==names(spc_test) # Debug
+
+# Creating balanced dataset
+spc_c_balanced<-downSample(spc_ML[,-ncol(spc_ML)], factor(spc_ML$infection)) %>%
+   dplyr::rename(infection=Class)
+
+trainIndex <- createDataPartition(spc_c_balanced$infection, p = .8, 
+                                  list = FALSE, 
+                                  times = 1)
+
+print("Datasets for infection identification")
+spc_Train <- spc_c_balanced[ trainIndex,]
+#spc_Train<-SMOTE(infection ~ ., spc_Train, k = 5, perc.over = 100, perc.under = 200) # for trying DMWR smote
+print("Training dataset :")
+table(spc_Train$infection)
+spc_valid  <- spc_c_balanced[-trainIndex,]
+print("Validation dataset :")
+table(spc_valid$infection)
+print("Test dataset:")
+table(spc_test$infection)
+print("Training dataset dimension")
+dim(spc_Train)
+training_control <- trainControl(method = "repeatedcv",
+                                 summaryFunction = twoClassSummary,
+                                 verboseIter = TRUE,
+                                 #sampling = "smote",
+                                 number = 10,
+                                 repeats = 10,
+                                 classProbs = TRUE)
+set.seed(999)
+
+```
+
+## t-Test of peaks intensity between infected and non-infected samples.
+```{r}
+
+# Convert data to long format
+df_long <- spc_Train %>%
+  pivot_longer(cols = -infection, names_to = "variable", values_to = "value")
+
+# Perform t-test per variable grouped by infection
+p_values_df <- df_long %>%
+  group_by(variable) %>%
+  summarise(t_test = list(t.test(value ~ infection)),
+            p_value = t_test[[1]]$p.value) %>%
+  select(variable, p_value) %>%
+  mutate(
+    p_adj_bonf = p.adjust(p_value, method = "bonferroni"),
+    significant_bonf = p_adj_bonf < 0.05
+  )
+bonf_threshold <- 0.05/nrow(p_values_df)
+print(c("P-value threshold corrected by Bonferroni method :", bonf_threshold))
+str(p_values_df)
+
+ggplot(p_values_df,aes(x = variable, y = p_value,color=significant_bonf)) +
+  geom_point( size=1, alpha=0.6) + xlab(label = "m/Z") + ylab(label = "t-Test p-value between infected and not-infectedi Lutzomyia longipalpis") +
+  scale_y_continuous(trans = c("log10", "reverse")) +
+  theme_minimal()
+``` 
+
+### SVM infection identification on adults
+
+```{r}
+numCores = detectCores()
+cl = parallel::makeCluster(numCores)
+doParallel::registerDoParallel(cl)
+model_infection_lutzomyia_svmLinear <- caret::train(
+  infection ~., data = spc_Train, 
+  method = "svmLinear",
+  tuneGrid = expand.grid(C = seq(0, 2, length = 20)),
+  trControl = training_control,
+  metric="ROC",
+)
+stopCluster(cl)
+
+summary(model_infection_lutzomyia_svmLinear) 
+print(model_infection_lutzomyia_svmLinear)
+```
+
+#### Validation dataset: prediction of the infection on infection SvmLinear
+
+```{r}
+results_lutzomyia_svmLinear<-predict(model_infection_lutzomyia_svmLinear,spc_valid) %>% as.data.frame()
+results_lutzomyia_svmLinear$predicted.class<-factor(results_lutzomyia_svmLinear$.)
+results_lutzomyia_svmLinear$true.class<-factor(spc_valid$infection)
+caret::confusionMatrix(results_lutzomyia_svmLinear$predicted.class,results_lutzomyia_svmLinear$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_svmLinear$predicted.class,target = results_lutzomyia_svmLinear$true.class)
+roc_knn_valid<-roc_jeu_donne(model_infection_lutzomyia_svmLinear,spc_valid)
+plot.roc(roc_knn_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_knn_valid)
+
+```
+#### Test dataset:  prediction of the infection on infection SvmLinear
+
+```{r}
+results_lutzomyia_svmLinear<-predict(model_infection_lutzomyia_svmLinear,spc_test) %>% as.data.frame()
+results_lutzomyia_svmLinear$predicted.class<-factor(results_lutzomyia_svmLinear$.)
+results_lutzomyia_svmLinear$true.class<-factor(spc_test$infection)
+caret::confusionMatrix(results_lutzomyia_svmLinear$predicted.class,results_lutzomyia_svmLinear$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_svmLinear$predicted.class,target = results_lutzomyia_svmLinear$true.class)
+roc_svm_valid<-roc_jeu_donne(model_infection_lutzomyia_svmLinear,spc_valid)
+plot.roc(roc_svm_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_svm_valid)
+roc_svm_test<-roc_jeu_donne(model_infection_lutzomyia_svmLinear,spc_test)
+plot.roc(roc_svm_test, add = TRUE,col="#0000a7", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_svm_test)
+legend("bottomright", 
+       legend=c(paste("svmLinear: validation dataset",round(auc(roc_svm_valid),3)),
+                               paste("svmLinear: test dataset",round(auc(roc_svm_test),3))),
+       lty = c(1,1,1),
+       col=c("#c1272d","#0000a7"),
+       par(mfrow=c(1,1))
+)
+```
+#### Predictive variables in SVM
+```{r}
+varImp(model_infection_lutzomyia_svmLinear) %>% plot(top=30)
+global_varimp<-varImp(model_infection_lutzomyia_svmLinear)
+varimp_svm<- global_varimp$importance %>%
+  rename(Overall_svm=X0) %>%
+  select(-c("X1")) %>%
+  rownames_to_column(var = "mz") %>%
+  mutate(mz = as.integer(gsub("`","",mz))) %>%
+  arrange(by=mz)
+
+global_varimp<-varimp_svm
+ggplot(global_varimp,aes(x = mz, y = Overall_svm)) +
+  geom_point( color="black", size=3, alpha=0.6) + xlab(label = "m/Z") + ylab(label = "Variable importance SVM Linear") +
+  theme_bw()
+``` 
+### Random Forest infection identification on infection
+
+```{r}
+numCores = detectCores()
+cl = parallel::makeCluster(numCores)
+doParallel::registerDoParallel(cl)
+tuneGrid <- expand.grid(.mtry = c(3, 5, 10, 15, 20))
+model_infection_lutzomyia_rf <- caret::train(
+  infection ~., data = spc_Train, 
+  method = "rf",
+  trControl = training_control,
+  metric="ROC",
+  tuneGrid = tuneGrid
+)
+stopCluster(cl)
+trellis.par.set(caretTheme())
+plot(model_infection_lutzomyia_rf)  
+summary(model_infection_lutzomyia_rf)
+print(model_infection_lutzomyia_rf)
+```
+#### Validation dataset:  prediction of the infection on infection RF
+
+```{r}
+results_lutzomyia_rf<-predict(model_infection_lutzomyia_rf,spc_valid) %>% as.data.frame()
+results_lutzomyia_rf$predicted.class<-factor(results_lutzomyia_rf$.)
+results_lutzomyia_rf$true.class<-factor(spc_valid$infection)
+caret::confusionMatrix(results_lutzomyia_rf$predicted.class,results_lutzomyia_rf$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_rf$predicted.class,target = results_lutzomyia_rf$true.class)
+```
+Ancienne version Accuracy = 1
+
+#### Test dataset:  prediction of the infection on infection RF
+
+```{r}
+results_lutzomyia_rf<-predict(model_infection_lutzomyia_rf,spc_test) %>% as.data.frame()
+results_lutzomyia_rf$predicted.class<-factor(results_lutzomyia_rf$.)
+results_lutzomyia_rf$true.class<-factor(spc_test$infection)
+caret::confusionMatrix(results_lutzomyia_rf$predicted.class,results_lutzomyia_rf$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_rf$predicted.class,target = results_lutzomyia_rf$true.class)
+
+roc_rf_valid<-roc_jeu_donne(model_infection_lutzomyia_rf,spc_valid)
+plot.roc(roc_rf_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_rf_valid)
+roc_rf_test<-roc_jeu_donne(model_infection_lutzomyia_rf,spc_test)
+plot.roc(roc_rf_test, add = TRUE,col="#0000a7", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_rf_test)
+legend("bottomright", 
+       legend=c(paste("Random Forest: validation dataset",round(auc(roc_rf_valid),3)),
+                               paste("Random Forest: test dataset",round(auc(roc_rf_test),3))),
+       lty = c(1,1,1),
+       col=c("#c1272d","#0000a7"),
+       par(mfrow=c(1,1))
+)
+```
+Ancien 1 XO classés X1 et 1 X1 X0, Accuracy : 0.9919
+
+#### Predictive variables in Random Forest : infection on adult
+```{r}
+varImp(model_infection_lutzomyia_rf) %>% plot(top=30)
+```
+#### Predictive variables in Random Forest : infection on adult
+```{r}
+varImp(model_infection_lutzomyia_rf) %>% plot(top=30)
+varimp<-varImp(model_infection_lutzomyia_rf)
+varimp_rf<-varimp$importance %>%
+  rename(Overall_rf=Overall) %>%
+  rownames_to_column(var = "mz") %>%
+  mutate(mz = as.integer(gsub("`","",mz))) %>%
+  arrange(by=mz)
+global_varimp<-left_join(global_varimp,varimp_rf, by="mz")
+ggplot(global_varimp,aes(x = mz, y = Overall_rf)) +
+  geom_point( color="blue", size=3, alpha=0.8) + xlab(label = "m/Z") +
+  geom_point( aes(x=mz, y=Overall_svm), color="darkgrey", size=3, alpha=0.4) +
+ylab(label = "Variable importance Random Forest") +
+  theme_bw()
+rm(varimp)
+```
+
+
+### PLS (Partial Least-Square) discrimination for infection
+
+```{r}
+numCores = detectCores()
+cl = parallel::makeCluster(numCores)
+doParallel::registerDoParallel(cl)
+tuneGrid <- expand.grid(.ncomp = c(3, 5, 10, 15, 20))
+model_infection_lutzomyia_pls <- caret::train(
+  infection ~., data = spc_Train, 
+  method = "pls",
+  trControl = training_control,
+  metric="ROC",
+  tuneGrid = tuneGrid
+)
+stopCluster(cl)
+
+print(model_infection_lutzomyia_pls)
+plot(model_infection_lutzomyia_pls)  
+
+```
+#### Validation dataset:  prediction of the infection on infection PLS
+
+```{r}
+results_lutzomyia_pls<-predict(model_infection_lutzomyia_pls,spc_valid) %>% as.data.frame()
+results_lutzomyia_pls$predicted.class<-factor(results_lutzomyia_pls$.)
+results_lutzomyia_pls$true.class<-factor(spc_valid$infection)
+caret::confusionMatrix(results_lutzomyia_pls$predicted.class,results_lutzomyia_pls$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_pls$predicted.class,target = results_lutzomyia_pls$true.class)
+```
+
+#### Test dataset: : prediction of the infection on infection PLS
+
+```{r}
+results_lutzomyia_pls<-predict(model_infection_lutzomyia_pls,spc_test) %>% as.data.frame()
+results_lutzomyia_pls$predicted.class<-factor(results_lutzomyia_pls$.)
+results_lutzomyia_pls$true.class<-factor(spc_test$infection)
+caret::confusionMatrix(results_lutzomyia_pls$predicted.class,results_lutzomyia_pls$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_pls$predicted.class,target = results_lutzomyia_pls$true.class)
+
+roc_pls_valid<-roc_jeu_donne(model_infection_lutzomyia_pls,spc_valid)
+plot.roc(roc_pls_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_pls_valid)
+roc_pls_test<-roc_jeu_donne(model_infection_lutzomyia_pls,spc_test)
+plot.roc(roc_pls_test, add = TRUE,col="#0000a7", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_pls_test)
+legend("bottomright", 
+       legend=c(paste("PLS: validation dataset",round(auc(roc_pls_valid),3)),
+                               paste("PLS: test dataset",round(auc(roc_pls_test),3))),
+       lty = c(1,1,1),
+       col=c("#c1272d","#0000a7"),
+       par(mfrow=c(1,1))
+)
+```
+
+
+#### Predictive variables in PLS : infection on adult
+```{r}
+varImp(model_infection_lutzomyia_pls) %>% plot(top=30)
+varimp<-varImp(model_infection_lutzomyia_pls)
+varimp_pls<- varimp$importance %>%
+  rename(Overall_pls=Overall) %>%
+  # select(-c("X1")) %>%
+  rownames_to_column(var = "mz") %>%
+  mutate(mz = as.integer(gsub("`","",mz))) %>%
+  arrange(by=mz)
+
+global_varimp<-left_join(global_varimp,varimp_pls, by="mz")
+
+ggplot(global_varimp,aes(x = mz, y = Overall_pls)) +
+  geom_point( color="red", size=3, alpha=0.8) +
+  geom_point( aes(x=mz, y=Overall_rf), color="blue", size=3, alpha=0.4) + xlab(label = "m/Z") +
+  geom_point( aes(x=mz, y=Overall_svm), color="darkgrey", size=3, alpha=0.4) +
+  ylab(label = "Variable importance")+ 
+  theme_bw()
+rm(varimp)
+
+```
+
+### KNN (K Near Neighbors) classification for infection
+
+```{r}
+numCores = detectCores()
+cl = parallel::makeCluster(numCores)
+doParallel::registerDoParallel(cl)
+model_infection_lutzomyia_knn <- caret::train(
+  infection ~., data = spc_Train, 
+  method = "knn",
+  trControl = training_control,
+  metric="ROC",
+)
+stopCluster(cl)
+
+print(model_infection_lutzomyia_knn)
+plot(model_infection_lutzomyia_knn)  
+
+```
+
+#### Validation dataset: prediction of the infection on infection knn
+
+```{r}
+results_lutzomyia_knn<-predict(model_infection_lutzomyia_knn,spc_valid) %>% as.data.frame()
+results_lutzomyia_knn$predicted.class<-factor(results_lutzomyia_knn$.)
+results_lutzomyia_knn$true.class<-factor(spc_valid$infection)
+caret::confusionMatrix(results_lutzomyia_knn$predicted.class,results_lutzomyia_knn$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_knn$predicted.class,target = results_lutzomyia_knn$true.class)
+```
+
+#### Test dataset: prediction of the infection on infection knn
+
+```{r}
+results_lutzomyia_knn<-predict(model_infection_lutzomyia_knn,spc_test) %>% as.data.frame()
+results_lutzomyia_knn$predicted.class<-factor(results_lutzomyia_knn$.)
+results_lutzomyia_knn$true.class<-factor(spc_test$infection)
+caret::confusionMatrix(results_lutzomyia_knn$predicted.class,results_lutzomyia_knn$true.class, mode = "everything", positive="X1")
+conf_mat(prediction = results_lutzomyia_knn$predicted.class,target = results_lutzomyia_knn$true.class)
+roc_knn_valid<-roc_jeu_donne(model_infection_lutzomyia_knn,spc_valid)
+plot.roc(roc_knn_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_knn_valid)
+roc_knn_test<-roc_jeu_donne(model_infection_lutzomyia_knn,spc_test)
+plot.roc(roc_knn_test, add = TRUE,col="#0000a7", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_knn_test)
+legend("bottomright", 
+       legend=c(paste("knn: validation dataset",round(auc(roc_knn_valid),3)),
+                               paste("knn: test dataset",round(auc(roc_knn_test),3))),
+       lty = c(1,1,1),
+       col=c("#c1272d","#0000a7"),
+       par(mfrow=c(1,1))
+)
+```
+
+#### Predictive variables in KNN : infection on adult
+```{r}
+varImp(model_infection_lutzomyia_knn) %>% plot(top=30)
+varimp<-varImp(model_infection_lutzomyia_knn)
+varimp_knn<- varimp$importance %>%
+  rename(Overall_knn=X0) %>%
+  select(-c("X1")) %>%
+  rownames_to_column(var = "mz") %>%
+  mutate(mz = as.integer(gsub("`","",mz))) %>%
+  arrange(by=mz)
+
+global_varimp<-left_join(global_varimp,varimp_knn, by="mz")
+
+ggplot(global_varimp) +
+  geom_point(aes(x=mz, y=Overall_knn),color="purple", size=3, alpha=0.8) +
+  geom_point( aes(x=mz, y=Overall_rf),color="red", size=3, alpha=0.2) +
+  geom_point( aes(x=mz, y=Overall_pls), color="blue", size=3, alpha=0.2) + xlab(label = "m/Z") +
+  ylab(label = "Variable importance")+ 
+  theme_bw()
+ggplot(global_varimp) +
+  geom_point(aes(x=mz, y=Overall_knn),color="purple", size=3, alpha=0.8) +
+  geom_point( aes(x=mz, y=Overall_svm), color="darkgrey", size=3, alpha=0.2) +
+  xlab(label = "m/Z") +
+  ylab(label = "Variable importance")+ 
+  theme_bw()
+rm(varimp)
+```
+
+### SDA (Shrinkage discriminant analysis) discrimination for infection
+
+```{r}
+numCores = detectCores()
+cl = parallel::makeCluster(numCores)
+doParallel::registerDoParallel(cl)
+model_infection_lutzomyia_sda <- caret::train(
+  infection ~., data = spc_Train, 
+  method = "sda",
+  trControl = training_control,
+  metric="ROC",
+)
+stopCluster(cl)
+
+print(model_infection_lutzomyia_sda)
+plot(model_infection_lutzomyia_sda)  
+
+```
+#### Validation dataset:  prediction of the infection on infection sda
+
+```{r}
+results_lutzomyia_sda<-predict(model_infection_lutzomyia_sda,spc_valid) %>% as.data.frame()
+results_lutzomyia_sda$predicted.class<-factor(results_lutzomyia_sda$.)
+results_lutzomyia_sda$true.class<-factor(spc_valid$infection)
+caret::confusionMatrix(results_lutzomyia_sda$predicted.class,results_lutzomyia_sda$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_sda$predicted.class,target = results_lutzomyia_sda$true.class)
+```
+
+#### Test dataset: : prediction of the infection on infection sda
+
+```{r}
+results_lutzomyia_sda<-predict(model_infection_lutzomyia_sda,spc_test) %>% as.data.frame()
+results_lutzomyia_sda$predicted.class<-factor(results_lutzomyia_sda$.)
+results_lutzomyia_sda$true.class<-factor(spc_test$infection)
+caret::confusionMatrix(results_lutzomyia_sda$predicted.class,results_lutzomyia_sda$true.class, mode = "everything", positive = "X1")
+conf_mat(prediction = results_lutzomyia_sda$predicted.class,target = results_lutzomyia_sda$true.class)
+roc_sda_valid<-roc_jeu_donne(model_infection_lutzomyia_sda,spc_valid)
+plot.roc(roc_sda_valid,col="#c1272d", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_sda_valid)
+roc_sda_test<-roc_jeu_donne(model_infection_lutzomyia_sda,spc_test)
+plot.roc(roc_sda_test, add = TRUE,col="#0000a7", xlim=c(1,0),legacy.axes=TRUE)
+auc(roc_sda_test)
+legend("bottomright", 
+       legend=c(paste("sda: validation dataset",round(auc(roc_sda_valid),3)),
+                               paste("sda: test dataset",round(auc(roc_sda_test),3))),
+       lty = c(1,1,1),
+       col=c("#c1272d","#0000a7"),
+       par(mfrow=c(1,1))
+)
+```
+
+#### Predictive variables in SDA : infection on adult
+```{r}
+varImp(model_infection_lutzomyia_sda) %>% plot(top=30)
+varimp<-varImp(model_infection_lutzomyia_sda)
+varimp_sda<- varimp$importance %>%
+  rename(Overall_sda=X0) %>%
+  select(-c("X1")) %>%
+  rownames_to_column(var = "mz") %>%
+  mutate(mz = as.integer(gsub("`","",mz))) %>%
+  arrange(by=mz)
+
+global_varimp<-left_join(global_varimp,varimp_sda, by="mz")
+
+ggplot(global_varimp) +
+  geom_point(aes(x=mz, y=Overall_sda),color="orange", size=3, alpha=0.8) +
+  geom_point( aes(x=mz, y=Overall_rf),color="red", size=3, alpha=0.2) +
+  geom_point( aes(x=mz, y=Overall_pls), color="blue", size=3, alpha=0.2) + xlab(label = "m/Z") +
+  ylab(label = "Variable importance")+ 
+  theme_bw()
+
+ggplot(global_varimp) +
+  geom_point(aes(x=mz, y=Overall_sda),color="orange", size=3, alpha=0.8) +
+  geom_point(aes(x=mz, y=Overall_knn),color="purple", size=3, alpha=0.2) +
+  geom_point( aes(x=mz, y=Overall_svm), color="darkgrey", size=3, alpha=0.2) +
+  xlab(label = "m/Z") +
+  ylab(label = "Variable importance")+ 
+  theme_bw()
+rm(varimp)
+```
+
+
+
+### Variable importance for best models
+Fig6 Lutzomyia
+```{r}
+# Scatter plot of variable importance
+p0 <- ggplot(global_varimp) +
+  geom_point( aes(x=mz, y=Overall_pls, color = "PLS"), size=1, alpha=0.5) +
+  geom_point(aes(x=mz, y=Overall_sda, color="SDA"), size=1, alpha=0.5) +
+  geom_point( aes(x=mz, y=Overall_rf, color="RF"), size=1, alpha=0.5) +
+  xlab(label = "m/Z") +
+  ylab(label = "VIP (%)") + 
+  scale_color_manual(
+    name   = NULL,                     # or "Method"
+    values = c("PLS" = "blue", "SDA" = "orange", "RF" = "red")
+  ) +
+  theme_classic() + 
+  theme(
+    legend.position  = "right",
+    legend.direction = "vertical",
+    plot.margin = unit(c(0, 0, 0, 0), "pt")
+  ) 
+p0
+# Plot spectra
+
+# Reshape to long format (m/z as x, intensity as y, group by infection)
+spc_long <- spc_ML %>%
+  pivot_longer(-infection, names_to = "mz", values_to = "intensity") %>%
+  mutate(mz = as.numeric(mz))
+
+# Compute means
+avg_spectra <- spc_long %>%
+  group_by(infection, mz) %>%
+  summarise(intensity = mean(intensity, na.rm = TRUE), .groups = "drop") %>%
+  pivot_wider(
+    id_cols = mz,
+    names_from = infection,
+    values_from = intensity
+  )
+
+p1<-ggplot(avg_spectra) + # Plot of the average spectra of not infected specimens
+  geom_line(aes(x = mz, y = X0),color = "blue", linewidth = 1.5, alpha = 0.5) +
+  labs(
+    x = "",
+    y = "Mean Intensity (AU)",
+  ) +
+  ylim(0,0.0009) +
+  theme_classic() +
+  theme(legend.position ="none",
+    plot.margin = unit(c(0, 0, 0, 0), "pt"))
+
+p2<-ggplot(avg_spectra) + # Plot of the average spectra of infected specimens
+  geom_line(aes(x = mz, y = X1), color = "red", linewidth = 1.5, alpha = 0.5) +
+  labs(
+    x = "",
+    y = "Mean Intensity (AU)",
+  ) +
+  ylim(0,0.0009) +
+  theme_classic() +
+  theme(legend.position ="none",
+    plot.margin = unit(c(0, 0, 0, 0), "pt"))
+
+
+plot_grid(p1, p2, p0, nrow = 2,ncol=2, align="v")
+# Define important features (e.g., top importance or non-zero)
+pls <- global_varimp$mz[global_varimp$Overall_pls > 5]  # or quantile(global_varimp$Overall_pls, 0.9)
+sda <- global_varimp$mz[global_varimp$Overall_sda > 5]
+rf  <- global_varimp$mz[global_varimp$Overall_rf  > 5]
+svm <- global_varimp$mz[global_varimp$Overall_svm  > 5]
+knn <- global_varimp$mz[global_varimp$Overall_knn  > 5]
+
+sets1 <- list(
+  PLS = unique(pls),
+  SDA = unique(sda),
+  RF  = unique(rf)
+  )
+sets2<-list(
+  SVM = unique(svm),
+  KNN = unique(knn),
+  PLS = unique(pls)
+)
+
+p3<-ggVennDiagram::ggVennDiagram(sets1,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2)) 
+
+p3bis<-ggVennDiagram::ggVennDiagram(sets2,label_alpha = 0, label_size = 4) +
+  scale_fill_distiller( direction = -1) +     
+  scale_fill_distiller(palette = "RdBu") +
+  scale_x_continuous(expand = expansion(mult = .2))
+  
+plot_grid(p3,p3bis, nrow=2, align = "v")
+
+
+# box plots 
+
+
+top3_rf <- global_varimp %>% slice_max(Overall_rf, n = 3)
+top3_sda <- global_varimp %>% slice_max(Overall_sda, n = 3)
+top3_pls <- global_varimp %>% slice_max(Overall_pls, n = 3)
+
+# Combined with labels
+top3_all <- bind_rows(
+  top3_rf %>% mutate(model = "RF"),
+  top3_sda %>% mutate(model = "SDA"),
+  top3_pls %>% mutate(model = "PLS")
+) %>%
+  arrange(desc(Overall_rf + Overall_sda + Overall_pls))  # Optional: rank by total imp
+
+top3_mz<-sort(unique(top3_all$mz)) %>% as.character()
+top3_colname<-c("infection","day_of_infection",top3_mz)
+
+df_long <- df_infection_lutzomyia %>%
+  select(any_of(top3_colname)) %>%
+  pivot_longer(all_of(top3_mz), names_to = "variable", values_to = "value")
+
+intersect(names(df_long), as.character(top3_mz))
+
+p4<-df_long %>% 
+  ggplot( aes(x = variable, y = value, fill = factor(infection))) +
+  geom_boxplot() +
+  scale_fill_manual(
+    values = c("X0" = "blue", "X1" = "red"),
+    labels = c("X0" = "Non-infected", "X1" = "Infected")
+  ) +
+  theme_classic() +
+  labs(x = "m/z", y = "Intensity (AU)", fill = "Infection") +
+  theme(legend.position = "bottom",
+    plot.margin = unit(c(0, 0, 0, 0), "pt"))
+plot_grid(p3,p4,nrow = 2, align="v", labels=c("D","E","F"))
+
+p5<-df_long %>% 
+  ggplot( aes(x = variable, y = value, fill = factor(day_of_infection))) +
+  geom_boxplot() +
+  facet_wrap(~infection, scales = "free", nrow=2) +
+  theme_minimal() +
+  labs(x = "m/z",
+       y = "Intensity (AU)",
+       fill = "Day after Infection") +
+  theme(legend.position = "bottom") +
+  guides(fill = guide_legend(nrow = 1))
+plot(p5)
+
+# p-values associated with the 6 most important variables
+
+p_values_df %>% 
+  dplyr::filter(variable %in% top3_mz)
+
+fig6<-plot_grid(p1,p2, p0, p3, p3bis, p4, 
+                nrow = 2, 
+                ncol=3, 
+                align="v", 
+                rel_heights = c(1, 1),
+  rel_widths = c(1, 1, 1),
+  labels = c("A","B","C","D","E","F"))
+
+# Writing data files for comparison between Nyssomyia and Lutzomyia
+
+write_excel_csv2(global_varimp, paste0(work_dir,"global_varimp_lutzomyia.csv"))
+write_excel_csv2(avg_spectra, paste0(work_dir,"avg_spectra_lutzomyia.csv"))
+write_excel_csv2(p_values_df, paste0(work_dir,"p_value_lutzomyia.csv"))
+``` 

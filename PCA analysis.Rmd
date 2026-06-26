@@ -1,0 +1,234 @@
+---
+title: "PCA analysis"
+author: "A. Huguenin"
+date: "2026-05-03"
+output: html_document
+---
+
+# Preprocessing 
+## Loading libraries
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+require(tidyverse)
+require(rstudioapi)
+require(ggplot2)
+require(ggpubr)
+require(cowplot)
+require(FactoMineR)
+require(factoextra)
+require(dendextend)
+require(pROC) 
+require(ROCR)
+require(ggimage)
+```
+
+## Loading data
+```{r}
+work_dir<-rstudioapi::selectDirectory()
+df<-readRDS(paste0(work_dir,"clean_dataset.RDS")) %>%
+  mutate(infection=factor(infection))
+``` 
+
+# *Lutzomyia longipalpis* analysis
+## Dataset
+Selection of only *Lu. longipalpis*
+```{r}
+df_infection_lutzomyia<- df %>% dplyr::filter(species == "Lutzomyia longipalpis") 
+``` 
+
+## PCA Exploration
+### Among *L. longipalpis* separation by sex and infection
+#### Performing PCA on whole dataset
+```{r}
+# Add PCA by day of infection
+df_longipalpis_pca<- df_infection_lutzomyia %>% 
+  dplyr::select(-c("samples","spot","date","file","plate","species","sex","stage","collection_date","maldi_acquisition_date","stage_simplified","infection","preservation_time","fullname","test","day_of_infection")) 
+res.df_longipalpis_pca <- df_longipalpis_pca %>%  PCA()
+fviz_eig(res.df_longipalpis_pca, addlabels = TRUE, ylim = c(0, 50))
+```
+
+#### Visualisation of component biplot
+```{r}
+df_infection_lutzomyia$infection <- factor(df_infection_lutzomyia$infection,
+                           levels = c(0, 1),
+                           labels = c("Not infected", "Infected"))
+
+
+p1<-fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(1,2)) + theme(legend.position = "bottom") 
+p1
+p2<- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p2
+p3 <- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point",col.ind = df_infection_lutzomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p3
+p3 <- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point",col.ind = df_infection_lutzomyia$infection,palette=c("blue","red"),  legend.title="infection", label="none", axes = c(2,4))+ theme(legend.position = "bottom")
+p3
+p3 <- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point",col.ind = df_infection_lutzomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(2,5))+ theme(legend.position = "bottom")
+p3
+
+p4<-fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(1,2)) + theme(legend.position = "bottom")
+p4
+p5<- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p5
+p6 <- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point",col.ind = df_infection_lutzomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p6
+
+p7<-fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$day_of_infection, legend.title="day_of_infection", label="none", axes = c(1,2)) + theme(legend.position = "bottom")
+p7
+p8<- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point", col.ind = df_infection_lutzomyia$day_of_infection, legend.title="day_of_infection", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p8
+p9 <- fviz_pca_ind(res.df_longipalpis_pca, geom.ind = "point",col.ind = df_infection_lutzomyia$day_of_infection, legend.title="day_of_infection", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p9
+```
+
+
+### Comparison of infection by day Figure 2 panel of PCA during infection
+Dataset is splitted by day of infection.
+future.apply is used to run PCA in parallel on each split
+```{r}
+day_splits <- df_longipalpis_pca %>%
+  split(df_infection_lutzomyia$day_of_infection)
+
+pca_results <- future.apply::future_lapply(day_splits, function(sub_df) {
+  PCA(sub_df[, sapply(sub_df, is.numeric)], graph = FALSE, ncp = 5)
+})
+
+names(pca_results) <- names(day_splits)
+
+plot_pca_set <- function(pca_obj, day_name, df_meta) {
+  # Match individuals by row names (ensures correct metadata alignment)
+  ind_rows <- rownames(pca_obj$ind$coord)
+  infection_col <- df_meta$infection[match(ind_rows, rownames(df_meta))]
+  str(infection_col)
+  levels(infection_col)
+  # infection_col <- factor(infection_col,
+  #                          levels = c(0, 1),
+  #                          labels = c("Not infected", "Infected"))
+
+  date_col <- df_meta$maldi_acquisition_date[match(ind_rows, rownames(df_meta))]
+  day_col <- df_meta$day_of_infection[match(ind_rows, rownames(df_meta))]
+  
+  # Eigenvalue plot
+  eig_plot <- fviz_eig(pca_obj, addlabels = TRUE, ylim = c(0, 50)) +
+    ggtitle(paste("Eigenvalues:", day_name))
+  
+  # Infection plots (5 axis combinations)
+  p1 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = infection_col,
+                     palette=c("blue","red"), legend.title = "Infection", 
+                     label = "none", axes = c(1,2)) + theme(legend.position = "bottom")
+  p2 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = infection_col,
+                     legend.title = "Infection", label = "none", axes = c(1,3)) + theme(legend.position = "bottom")
+  p3_12 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = infection_col,
+                        legend.title = "Infection",palette=c("blue","red"),  label = "none", axes = c(2,3)) + theme(legend.position = "bottom")
+  p4_12 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = infection_col,
+                        legend.title = "Infection", palette=c("blue","red"), label = "none", axes = c(2,4)) + theme(legend.position = "bottom")
+  p5_12 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = infection_col,
+                        legend.title = "Infection", palette=c("blue","red"), label = "none", axes = c(2,5)) + theme(legend.position = "bottom")
+  
+  # Date plots (3 axis combinations)
+  p_date1 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = date_col,
+                          legend.title = "Acquisition Date", label = "none", axes = c(1,2)) + theme(legend.position = "bottom")
+  p_date2 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = date_col,
+                          legend.title = "Acquisition Date", label = "none", axes = c(1,3)) + theme(legend.position = "bottom")
+  p_date3 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = date_col,
+                          legend.title = "Acquisition Date", label = "none", axes = c(2,3)) + theme(legend.position = "bottom")
+  
+  # Day plots (3 axis combinations)  
+  p_day1 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = day_col,
+                         legend.title = "Day of Infection", label = "none", axes = c(1,2)) + theme(legend.position = "bottom")
+  p_day2 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = day_col,
+                         legend.title = "Day of Infection", label = "none", axes = c(1,3)) + theme(legend.position = "bottom")
+  p_day3 <- fviz_pca_ind(pca_obj, geom.ind = "point", col.ind = day_col,
+                         legend.title = "Day of Infection", label = "none", axes = c(2,3)) + theme(legend.position = "bottom")
+  
+  return(list(eig = eig_plot, infection = list(p1, p2, p3_12, p4_12, p5_12),
+              date = list(p_date1, p_date2, p_date3),
+              day = list(p_day1, p_day2, p_day3)))
+}
+all_plots <- future.apply::future_lapply(names(pca_results), function(day) {
+  plot_pca_set(pca_results[[day]], day, df_infection_lutzomyia)
+}, future.seed = TRUE)
+names(all_plots) <- names(pca_results)
+
+``` 
+
+#### Results from Day 0 (not infected)
+```{r}
+print("PCA Day 0")
+print(all_plots$`0`)
+``` 
+
+#### Results from Day 2
+```{r}
+print("PCA Day 2")
+print(all_plots$`2`)
+``` 
+
+#### Results from Day 4
+```{r}
+print("PCA Day 4")
+print(all_plots$`4`)
+``` 
+#### Results from Day 5
+```{r}
+print("PCA Day 5")
+print(all_plots$`5`)
+``` 
+#### Results from Day 6
+```{r}
+print("PCA Day 6")
+print(all_plots$`6`)
+``` 
+
+#### Results from Day 7
+```{r}
+print("PCA Day 7")
+print(all_plots$`7`)
+``` 
+
+# *Nyssomyia neivai* analysis
+## Dataset
+Selection of only *Ny. neivai*
+```{r}
+df_infection_nyssomyia<- df %>% dplyr::filter(species == "Nyssomyia neivai") 
+df_infection_nyssomyia$infection <- factor(df_infection_nyssomyia$infection,
+                           levels = c(0, 1),
+                           labels = c("Not infected", "Infected"))
+``` 
+## Among *L. nyssomyia* separation by sex and infection
+
+```{r}
+# Add PCA by day of infection
+df_nyssomyia_pca<- df_infection_nyssomyia %>% 
+  dplyr::select(-c("samples","spot","date","plate","species","sex","file","stage","collection_date",,"maldi_acquisition_date",,"stage_simplified","infection","preservation_time","fullname","test","day_of_infection")) 
+res.df_nyssomyia_pca <- df_nyssomyia_pca %>%  PCA()
+fviz_eig(res.df_nyssomyia_pca, addlabels = TRUE, ylim = c(0, 50))
+```
+
+#### Visualisation of component biplot
+```{r}
+p1_nyssomyia_pca<-fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$infection,palette=c("blue","red"),  legend.title="infection", label="none", axes = c(1,2)) + theme(legend.position = "bottom")
+p1_nyssomyia_pca
+p2_nyssomyia_pca<- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$infection,palette=c("blue","red"),  legend.title="infection", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p2_nyssomyia_pca
+p3_nyssomyia_pca <- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point",col.ind = df_infection_nyssomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p3_nyssomyia_pca
+p3_nyssomyia_pca <- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point",col.ind = df_infection_nyssomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(2,4))+ theme(legend.position = "bottom")
+p3_nyssomyia_pca
+p3_nyssomyia_pca <- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point",col.ind = df_infection_nyssomyia$infection, palette=c("blue","red"), legend.title="infection", label="none", axes = c(2,5))+ theme(legend.position = "bottom")
+p3_nyssomyia_pca
+
+p4_nyssomyia_pca<-fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(1,2)) + theme(legend.position = "bottom")
+p4_nyssomyia_pca
+p5_nyssomyia_pca<- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p5_nyssomyia_pca
+p6_nyssomyia_pca <- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point",col.ind = df_infection_nyssomyia$maldi_acquisition_date, legend.title="Acquisition date", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p6_nyssomyia_pca
+
+p7_nyssomyia_pca<-fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$day_of_infection, legend.title="Day of Infection", label="none", axes = c(1,2)) + theme(legend.position = "bottom")
+p7_nyssomyia_pca
+p8_nyssomyia_pca<- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point", col.ind = df_infection_nyssomyia$day_of_infection, legend.title="Day of Infection", label="none", axes = c(1,3))+ theme(legend.position = "bottom")
+p8_nyssomyia_pca
+p9_nyssomyia_pca <- fviz_pca_ind(res.df_nyssomyia_pca, geom.ind = "point",col.ind = df_infection_nyssomyia$day_of_infection, legend.title="Day of Infection", label="none", axes = c(2,3))+ theme(legend.position = "bottom")
+p9_nyssomyia_pca
+```

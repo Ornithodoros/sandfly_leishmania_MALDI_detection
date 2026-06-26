@@ -9,3 +9,5 @@ Sandflies_infection_ML_Lutzomyia.Rmd
 Sandflies_infection_ML_nyssomyia.Rmd
 ## Comparaison of variable of interest between the two group of sandflies
 Sandflies_ML_fig8.Rmd
+## PCA analysis
+PCA analysis.Rmd
